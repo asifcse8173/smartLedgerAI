@@ -1,0 +1,230 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: SmartLedger AI - AI Expense Tracker Hackathon MVP
+
+Globals:
+  Function:
+    Timeout: 30
+    Runtime: nodejs20.x
+    Environment:
+      Variables:
+        AWS_REGION: !Ref AWS::Region
+        EXPENSES_TABLE: !Ref ExpensesTable
+        RECEIPTS_BUCKET: !Ref ReceiptsBucket
+        BEDROCK_MODEL_ID: anthropic.claude-3-haiku-20240307-v1:0
+    LoggingConfig:
+      LogFormat: JSON
+      ApplicationLogLevel: INFO
+      SystemLogLevel: INFO
+    Tracing: Active
+    Architectures:
+      - x86_64
+
+Parameters:
+  StageName:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment stage name
+
+Resources:
+  # DynamoDB Table for Expenses
+  ExpensesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub smartledger-expenses-${StageName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: id
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Project
+          Value: SmartLedgerAI
+        - Key: Stage
+          Value: !Ref StageName
+
+  # S3 Bucket for Receipts (Private)
+  ReceiptsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub smartledger-receipts-${StageName}-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldReceipts
+            Status: Enabled
+            ExpirationInDays: 365
+            NoncurrentVersionExpirationInDays: 30
+      Tags:
+        - Key: Project
+          Value: SmartLedgerAI
+        - Key: Stage
+          Value: !Ref StageName
+
+  # S3 Bucket Policy - Deny unencrypted puts
+  ReceiptsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ReceiptsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyUnencryptedObjectUploads
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub ${ReceiptsBucket.Arn}/*
+            Condition:
+              StringNotEquals:
+                s3:x-amz-server-side-encryption: AES256
+
+  # API Gateway
+  ApiGateway:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref StageName
+      Cors:
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: "'*'"
+        MaxAge: "'3600'"
+      Auth:
+        DefaultAuthorizer: NONE
+      DefinitionBody:
+        Fn::Transform:
+          Name: AWS::Include
+          Parameters:
+            Location: ./openapi.yaml
+
+  # Expenses Lambda Function
+  ExpensesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub smartledger-expenses-${StageName}
+      CodeUri: backend/functions/expenses/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ExpensesTable
+        - DynamoDBWritePolicy:
+            TableName: !Ref ExpensesTable
+        - CloudWatchPutMetricPolicy: {}
+      Events:
+        GetExpenses:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /expenses
+            Method: GET
+        GetExpense:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /expenses/{id}
+            Method: GET
+        CreateExpense:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /expenses
+            Method: POST
+        UpdateExpense:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /expenses/{id}
+            Method: PUT
+        DeleteExpense:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /expenses/{id}
+            Method: DELETE
+        HealthCheck:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /health
+            Method: GET
+
+  # Receipt AI Lambda Function
+  ReceiptAIFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub smartledger-receipt-ai-${StageName}
+      CodeUri: backend/functions/receipt-ai/
+      Handler: app.handler
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref ReceiptsBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-haiku-20240307-v1:0
+        - CloudWatchPutMetricPolicy: {}
+      Events:
+        ExtractReceipt:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /receipts/extract
+            Method: POST
+        HealthCheck:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /health
+            Method: GET
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/
+    Export:
+      Name: !Sub smartledger-api-url-${StageName}
+
+  ExpensesTableName:
+    Description: DynamoDB table name
+    Value: !Ref ExpensesTable
+    Export:
+      Name: !Sub smartledger-expenses-table-${StageName}
+
+  ReceiptsBucketName:
+    Description: S3 bucket name for receipts
+    Value: !Ref ReceiptsBucket
+    Export:
+      Name: !Sub smartledger-receipts-bucket-${StageName}
+
+  ExpensesFunctionArn:
+    Description: Expenses Lambda function ARN
+    Value: !GetAtt ExpensesFunction.Arn
+    Export:
+      Name: !Sub smartledger-expenses-function-${StageName}
+
+  ReceiptAIFunctionArn:
+    Description: Receipt AI Lambda function ARN
+    Value: !GetAtt ReceiptAIFunction.Arn
+    Export:
+      Name: !Sub smartledger-receipt-ai-function-${StageName}
